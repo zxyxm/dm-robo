@@ -4,6 +4,7 @@ import struct
 import unittest
 
 from dm_debug import Joint, move
+from dm_motor.control import MotionStopped, UnsafeMotion, set_control_mode
 
 
 class SimBus:
@@ -60,6 +61,82 @@ class SixAxisTest(unittest.TestCase):
         with self.assertRaises(OSError):
             move(bus, self.joints, [0.] * 6)
         self.assertEqual(sorted(bus.disabled), list(range(1, 7)))
+        self.assertFalse(bus.enabled)
+
+    def test_cancel_during_motion_disables_all(self):
+        bus = SimBus()
+        stopped = False
+
+        def stop_after_sample(_feedback):
+            nonlocal stopped
+            stopped = True
+
+        with self.assertRaises(MotionStopped):
+            move(bus, self.joints, [0.] * 6, stop_after_sample,
+                 stop_requested=lambda: stopped)
+        self.assertEqual(sorted(bus.disabled), list(range(1, 7)))
+        self.assertFalse(bus.enabled)
+
+    def test_runaway_during_hold_stops_before_trajectory(self):
+        class RunawayBus(SimBus):
+            def send(self, ident, payload):
+                super().send(ident, payload)
+                if ident in self.enabled and payload[-1] != 0xfc:
+                    reply_id, reply = self.frames[-1]
+                    self.frames[-1] = reply_id, reply[:3] + bytes.fromhex("10 08 00") + reply[6:]
+
+        bus = RunawayBus()
+        phases = []
+        with self.assertRaisesRegex(UnsafeMotion, "overspeed"):
+            move(bus, self.joints[:1], [math.radians(1)],
+                 on_trace=lambda phase, *_: phases.append(phase))
+        self.assertEqual(phases, ["precheck", "enable", "hold"])
+        self.assertEqual(bus.disabled, [1])
+        self.assertFalse(bus.enabled)
+
+    def test_velocity_is_encoded_with_direction(self):
+        motor = Joint(1, 17, (12.5, 30, 10))
+        velocities = [int.from_bytes(motor.target(0., speed), "big") >> 36 & 0xfff
+                      for speed in (-.1, 0., .1)]
+        self.assertLess(velocities[0], velocities[1])
+        self.assertLess(velocities[1], velocities[2])
+
+    def test_switch_mode_and_route_single_axis_frames(self):
+        class ModeBus(SimBus):
+            mode = 1
+
+            def __init__(self):
+                super().__init__()
+                self.commands = []
+
+            def send(self, ident, payload):
+                if ident == 0x7ff and payload[3] == 10:
+                    if payload[2] == 0x55:
+                        self.mode = struct.unpack_from("<I", payload, 4)[0]
+                    elif payload[2] == 0x33:
+                        self.frames.append((17, payload[:4] + struct.pack("<I", self.mode)))
+                    return
+                if ident in (0x101, 0x201):
+                    self.commands.append((ident, payload))
+                    if ident == 0x101 and 1 in self.enabled:
+                        angle = struct.unpack_from("<f", payload)[0]
+                        self.pos[1] = round((angle / 12.5 + 1) * 65535 / 2)
+                    super().send(0x7ff, struct.pack("<HB5x", 1, 0xcc))
+                    return
+                super().send(ident, payload)
+
+        motor = self.joints[0]
+        bus = ModeBus()
+        self.assertEqual(set_control_mode(bus, motor, 2), 2)
+        move(bus, [motor], [math.radians(.2)], mode=2)
+        self.assertTrue(bus.commands)
+        self.assertTrue(all(ident == 0x101 for ident, _ in bus.commands))
+        self.assertTrue(any(struct.unpack("<ff", data)[1] > 0 for _, data in bus.commands))
+        self.assertEqual(set_control_mode(bus, motor, 3), 3)
+        bus.commands.clear()
+        move(bus, [motor], [-math.radians(.2)], mode=3)
+        self.assertTrue(all(ident == 0x201 for ident, _ in bus.commands))
+        self.assertTrue(any(struct.unpack("<f4x", data)[0] < 0 for _, data in bus.commands))
         self.assertFalse(bus.enabled)
 
 
