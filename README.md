@@ -1,16 +1,34 @@
 # 达妙六轴机械臂
 
-本仓库提供通用 CAN 电机调试命令行、Qt 上位机及[达妙官方手册](资料/手册/)。
+本仓库提供 MuJoCo 机械臂仿真、CAN 电机调试命令行、Qt 上位机及[达妙官方手册](资料/手册/)。
+
+## MuJoCo 仿真
+
+在 Windows 仓库根目录使用 64 位 Python 3.10 安装依赖。已有 `.venv` 时可跳过创建环境的命令。
+
+```powershell
+py -3.10 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install mujoco==3.1.6 numpy==1.26.4 scipy==1.13.1 pyserial==3.5
+```
+
+双击根目录的 `启动机械臂孪生.cmd` 进入装配体 5 超声扫查仿真。装配体 4 写字演示、无界面孪生和离线测试也可从主仓库直接运行。
+
+```powershell
+.\.venv\Scripts\python.exe arm4_panel.py --writing
+.\.venv\Scripts\python.exe arm4_fk.py
+.\.venv\Scripts\python.exe arm4_twin.py --demo --headless --frames 10
+.\.venv\Scripts\python.exe -m unittest discover -v
+```
 
 ## 项目子模块
 
-MuJoCo 孪生、超声扫查、SolidWorks 装配图纸与配套资料位于 [`project` 子模块](https://github.com/zxyxm/dm-robo-project)。有私有子仓库访问权限时，在主仓库根目录执行：
+SolidWorks 装配图纸、客户资料与项目笔记位于私有的 [`project` 子模块](https://github.com/zxyxm/dm-robo-project)。有访问权限时，在主仓库根目录执行：
 
 ```sh
 git submodule update --init --recursive
 ```
 
-子模块检出后，按 `project/README.md` 安装仿真依赖。Windows 启动器位于 `project/启动机械臂孪生.cmd`。
+仿真所需的模型、网格和算例数据已随主仓库提供，可直接运行。
 
 ## 六轴达妙 CAN 调试
 
