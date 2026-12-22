@@ -22,7 +22,7 @@ from serial.tools.list_ports import comports
 
 from arm4_writing import pen_trajectory, draw_ink
 from arm4_fk import load_model
-from arm5_motion import SPEED, motion_frames, ceiling_park_frames
+from arm5_motion import SPEED, motion_frames, ceiling_park_frames, scan_transition
 from arm5_coverage import optimize_mount, BLUE, draw_area, sample_section, solve_area
 from arm5_guides import box_mm, guides, draw_coordinates
 from arm5_scan import AXES, CENTER, ROOT, Workspace, surface_runs, surface_start
@@ -121,6 +121,7 @@ class Panel:
             self.zero_btn.pack(anchor="w",pady=4)
             ttk.Label(forces,textvariable=self.load_text,justify="left").pack(anchor="w")
             self.force_control = ProbeControl()
+            self.force_nominal = None
             self.tau = None
             self.feedback_at = 0.
             self.force_bias = np.zeros(6)
@@ -231,8 +232,16 @@ class Panel:
         ttk.Label(outer, textvariable=self.pose).pack(anchor="w", pady=6)
         if ultrasound:
             self.preview_work = Workspace(self.model)
-            self.follow_slice()
-            self.q = np.radians([slider.get() for slider,_ in self.rows])
+            # Set the initial pose before opening the viewer. All subsequent
+            # changes of scan start go through the transition planner.
+            home = next(surface_runs(self.preview_work, self.slice_axis, self.position_mm[self.slice_axis],
+                                     self.arc_angles[self.slice_axis], 0, 0, self.q), [])
+            if home:
+                self.q = home[0]
+                for (slider, _), angle in zip(self.rows, np.degrees(self.q)):
+                    slider.set((angle+180)%360-180)
+            else:
+                self.status.set("当前断面的标记点不可达")
         update_pose(self.model,self.data,self.q,0,1)
         self.last_motion = time.monotonic()
         self.next_dock = 0.
@@ -253,20 +262,7 @@ class Panel:
             self.follow_slice()
 
     def follow_slice(self):
-        axis = self.slice_axis
-        poses = next(surface_runs(self.preview_work, axis, self.position_mm[axis],
-                                  self.arc_angles[axis], 0, 0, self.q), [])
-        if not poses:
-            for (slider,_),angle in zip(self.rows,np.degrees(self.q)):
-                slider.set(float((angle+180)%360-180))
-            self.status.set("当前断面的标记点不可达 · 探头保持上次姿态")
-            return
-        target = (poses[0]+np.pi)%(2*np.pi)-np.pi
-        self.preview_target = target.copy()
-        self.running.set(False)
-        for (slider,_),angle in zip(self.rows,np.degrees(target)):
-            slider.set(angle)
-        self.status.set("探头限速跟随当前断面")
+        self.initialize_scan(("preview", 0))
 
     def slide_plane(self,value):
         self.position_mm[self.slice_axis] = float(value)
@@ -555,6 +551,9 @@ class Panel:
         if self.writing is not None:
             self.writing = None
             for (slider,_),q in zip(self.rows,self.q):
+                # ttk.Scale ignores set() while disabled. Keep the next manual
+                # tick at the last accepted pose, including after a safety stop.
+                slider.state(["!disabled"])
                 slider.set((np.degrees(q)+180)%360-180)
             self.status.set("设置已变更 · 可直接扫描")
         self.scrub.configure(from_=0,to=100)
@@ -629,7 +628,7 @@ class Panel:
             self.status.set("自动扫描 · 沿可达弧段往返")
 
     def request_scan(self,mode,value):
-        if self.pending_scan is None:
+        if self.pending_scan is None or self.pending_scan[0] == "preview":
             self.initialize_scan((mode,value))
         else:
             self.pending_scan = (mode,value)
@@ -645,39 +644,58 @@ class Panel:
         self.running.set(False)
         axis = self.slice_axis
         position = self.position_mm[axis]
-        initial = self.q.copy()
+        model = self.model
+        preview = request[0] == "preview"
+        initial = (self.force_nominal if self.force_nominal is not None else self.q).copy()
         cancel = self.cancel_plan = Event()
         result = SimpleQueue()
-        self.status.set("正在求解当前起点相连的可扫弧段")
+        self.status.set("正在检查断面跟随路径" if preview else "正在求解当前起点相连的可扫弧段")
         def plan():
             try:
-                work = Workspace(self.model)
+                work = Workspace(model)
                 def side(l,r):
                     poses = next(surface_runs(work,axis,position,angle,l,r,initial,connected=True),[])
                     return np.asarray(poses)
                 home = side(0,0)
                 if not len(home):
                     raise ValueError("所选起点不可达，请移动橙线或调整起点")
+                approach = scan_transition(work, initial, home[0], cancel)
+                if cancel.is_set():
+                    return
+                if preview:
+                    result.put((approach, home, 0))
+                    return
                 sides = []
                 for l,r in ((180,0),(0,180)):
                     if cancel.is_set():
                         return
                     poses = side(l,r)
                     sides.append(np.vstack([home,list(motion_frames(poses))]) if len(poses)>1 else home)
-                result.put((np.vstack([sides[0][::-1],sides[1][1:]]),len(sides[0])-1))
+                result.put((approach, np.vstack([sides[0][::-1],sides[1][1:]]), len(sides[0])-1))
             except Exception as exc:
-                result.put((None,str(exc)))
-        Thread(target=plan,daemon=True).start()
+                result.put((None, None, str(exc)))
         def control():
+            # Coalesce slider events before starting expensive geometry checks.
+            if preview:
+                ready = time.monotonic() + .1
+                while time.monotonic() < ready:
+                    yield initial, False
+            Thread(target=plan,daemon=True).start()
             while result.empty():
                 yield initial,False
-            path,origin = result.get()
+            approach,path,origin = result.get()
             if path is None:
                 self.pending_scan = None
                 self.finished_message = origin
                 return
-            for q in motion_frames([initial,path[origin]]):
+            for q in approach:
                 yield q,False
+            while np.max(abs((self.q-path[origin]+np.pi)%(2*np.pi)-np.pi)) > 1e-4:
+                yield path[origin],False
+            if preview:
+                self.pending_scan = None
+                self.finished_message = "已到达当前断面起点"
+                return
             index = origin
             if self.pending_scan[0]=="limit":
                 for index in range(origin-1,-1,-1):
@@ -935,9 +953,12 @@ class Panel:
             t = time.monotonic() - self.t0
             self.q = np.radians([28,18,25,20,18,40]) * np.sin(t*np.array([.6,.42,.55,.73,.8,.95]))
         if self.ultrasound:
-            if self.mode=="sim" and self.track is not None and self.force_on.get():
+            pressing = self.mode=="sim" and self.track is not None and self.force_on.get()
+            if pressing:
+                self.force_nominal = self.q.copy()
                 self.q = self.force_control.correct(self.model,self.data,self.q,self.force_goal.get(),.025)
-            else:
+            elif self.writing is None or self.force_nominal is None:
+                self.force_nominal = None
                 self.force_control.offset = self.force_control.previous_force = 0.
         now = time.monotonic()
         dt = max(now-self.last_motion,1e-9)
@@ -948,16 +969,25 @@ class Panel:
             # Keep a stalled UI from spending its entire missed time in one frame.
             ratio = max(1.,np.max(abs(delta)/SPEED)/min(dt,.04))
             self.q = previous + delta/ratio
-            if self.ultrasound:
-                following = manual and hasattr(self,"preview_target") and np.allclose(
-                    (previous+delta-self.preview_target+np.pi)%(2*np.pi)-np.pi,0.,atol=1e-8)
-                if not self.parking and (following or self.writing is not None):
+            if self.ultrasound and self.writing is not None:
+                if not self.parking:
                     # Before scanning, a manually jogged arm may need to approach alignment.
                     self.preview_work.d.qpos[:] = previous
                     mujoco.mj_kinematics(self.model,self.preview_work.d)
                     axis = self.preview_work.d.site("flange").xmat.reshape(3,3)[:,2]
                     if self.track is not None or np.linalg.norm(axis-[1,0,0]) < 1e-6:
                         self.q = self.preview_work.flange_locked_step(previous,delta/ratio,SPEED*min(dt,.04))
+                # Speed limiting, wrist correction and force control can all
+                # change a planned frame. Check the pose actually being displayed.
+                clear = self.preview_work.clear_at(self.q, probe_indent=self.force_control.offset)
+                if not clear:
+                    self.q = previous
+                    ink = False
+                    self.invalidate_scan()
+                    self.status.set("路径未通过碰撞检查，已停止并保持上一姿态")
+                elif not pressing and self.force_nominal is not None and self.preview_work.clearance_ok():
+                    self.force_nominal = None
+                    self.force_control.offset = self.force_control.previous_force = 0.
             self.velocity = (self.q-previous)/dt
         fresh = self.mode=="sim" or (self.mode=="hardware" and now-getattr(self,"feedback_at",0)<.5)
         speeds = "  ".join(f"J{i+1} {v:+.1f}" for i,v in enumerate(np.degrees(self.velocity)))

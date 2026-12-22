@@ -4,7 +4,7 @@ import struct
 import unittest
 
 from dm_debug import Joint, move
-from dm_motor.control import MotionStopped, UnsafeMotion, set_control_mode
+from dm_motor.control import DisableUnconfirmed, MotionStopped, UnsafeMotion, set_control_mode
 
 
 class SimBus:
@@ -76,6 +76,69 @@ class SixAxisTest(unittest.TestCase):
                  stop_requested=lambda: stopped)
         self.assertEqual(sorted(bus.disabled), list(range(1, 7)))
         self.assertFalse(bus.enabled)
+
+    def test_status_ignores_register_replies_and_short_frames(self):
+        bus = SimBus()
+        motor = self.joints[0]
+        motor.probe(bus)
+        bus.enabled.add(1)
+        bus.frames.extend([(17, b""), (17, b"\x01")])
+        for op in (0x33, 0x55, 0xaa):
+            bus.frames.append((17, struct.pack("<HBBI", 1, op, 10, 1)))
+        self.assertEqual(motor.status(bus)[0], 1)
+        self.assertFalse(bus.frames)
+
+    def test_lost_disable_with_stale_feedback_fails_closed(self):
+        class LostDisableBus(SimBus):
+            polls = 0
+            dropped = False
+
+            def send(self, ident, payload):
+                if payload == b'\xff' * 7 + b'\xfd':
+                    self.dropped = True
+                    # Multiple old disabled samples were queued before the stop.
+                    self.frames.extend([(17, bytes.fromhex("01 80 00 80 08 00 19 1a"))] * 2)
+                    return
+                if self.dropped and ident == 0x7ff and payload[2] == 0xcc:
+                    self.polls += 1
+                    if self.polls == 1:
+                        self.frames.append((17, bytes.fromhex("01 80 00 80 08 00 19 1a")))
+                        return
+                    self.frames.append((17, struct.pack("<HBBI", 1, 0x33, 10, 1)))
+                super().send(ident, payload)
+
+        bus = LostDisableBus()
+        with self.assertRaises(DisableUnconfirmed):
+            move(bus, self.joints[:1], [0.], stop_requested=lambda: bool(bus.enabled))
+        self.assertEqual(bus.enabled, {1})
+        self.assertEqual(bus.polls, 3)
+
+    def test_actual_travel_guard_all_modes(self):
+        class OvershootBus(SimBus):
+            def send(self, ident, payload):
+                if ident == 0x7ff and payload[2:4] == b'\x33\x0a':
+                    self.frames.append((17, payload[:4] + struct.pack("<I", mode)))
+                    return
+                if ident in (0x101, 0x201):
+                    super().send(0x7ff, struct.pack("<HB5x", 1, 0xcc))
+                else:
+                    super().send(ident, payload)
+                if tracking and ident != 0x7ff and 1 in self.enabled:
+                    master, data = self.frames[-1]
+                    pos = 32768 + round(math.radians(direction * 5.7) * 65535 / 25)
+                    self.frames[-1] = master, data[:1] + pos.to_bytes(2, "big") + data[3:]
+
+        for mode in (1, 2, 3):
+            for direction in (-1, 1):
+                with self.subTest(mode=mode, direction=direction):
+                    bus = OvershootBus()
+                    tracking = []
+                    with self.assertRaisesRegex(UnsafeMotion, "5 degree travel"):
+                        move(bus, self.joints[:1], [math.radians(direction * 5)], mode=mode,
+                             on_sample=lambda feedback: tracking.append(feedback))
+                    self.assertEqual(len(tracking), 1)
+                    self.assertEqual(bus.disabled, [1])
+                    self.assertFalse(bus.enabled)
 
     def test_runaway_during_hold_stops_before_trajectory(self):
         class RunawayBus(SimBus):

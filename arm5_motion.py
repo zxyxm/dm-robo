@@ -2,6 +2,7 @@
 import numpy as np
 import mujoco
 from scipy.interpolate import CubicHermiteSpline, PchipInterpolator
+from arm5_scan import section_pose
 
 # Comfortable simulation limits for the loaded shoulder and faster wrist axes.
 SPEED = np.radians([24, 18, 22, 32, 38, 42])
@@ -31,12 +32,53 @@ def motion_frames(poses, dt=.025):
         yield path(knots[-1]*i/frames)
 
 
+def scan_transition(work, initial, goal, stop):
+    """Plan a checked approach to a YZ scan pose, following the surface when in contact."""
+    def surface_coordinates(q):
+        work.d.qpos[:] = q
+        mujoco.mj_kinematics(work.m, work.d)
+        site = work.d.site("acoustic")
+        unit = (site.xpos - work.center) / work.radii
+        if (abs(unit[0]) >= 1 or unit[2] < -1e-6 or abs(np.linalg.norm(unit)-1) > .01
+                or np.linalg.norm(site.xmat.reshape(3, 3)[:, 1] - [1, 0, 0]) > .001):
+            return None
+        return np.array([unit[0], np.degrees(np.arctan2(unit[2], unit[1]))])
+
+    start, end = surface_coordinates(initial), surface_coordinates(goal)
+    poses = [initial]
+    if start is not None and end is not None:
+        # A straight joint interpolation can cut through the phantom even
+        # when both endpoints are valid. Sample every 2 degrees / 2 mm.
+        dx, angle = abs(end - start)
+        count = max(1, int(np.ceil(max(dx * work.radii[0] / .002, angle / 2))))
+        for fixed, theta in np.linspace(start, end, count + 1)[1:-1]:
+            if stop.is_set():
+                return []
+            point, frame = section_pose(0, fixed, theta, work.radii, work.center)
+            ref = poses[-1]
+            deltas = [(q-ref+np.pi) % (2*np.pi)-np.pi for q in work.solutions(point, frame)]
+            for delta in sorted(deltas, key=np.linalg.norm):
+                if np.max(abs(delta)) <= .35 and work.feasible(ref+delta, point, frame):
+                    poses.append(ref+delta)
+                    break
+            else:
+                raise ValueError("断面之间没有连续可达的表面路径")
+        if np.max(abs((goal-poses[-1]+np.pi) % (2*np.pi)-np.pi)) > .35:
+            raise ValueError("扫查起点需要切换关节姿态，请调整起点")
+    poses.append(goal)
+    frames = []
+    for q in motion_frames(poses):
+        if stop.is_set():
+            return []
+        if not work.clear_at(q):
+            raise ValueError("通往扫查起点的路径未通过碰撞检查，已保持原姿态")
+        frames.append(q)
+    return frames
+
+
 def ceiling_park_frames(work,initial,stop):
     """Lift clear of the surface, then fold along the +Y ceiling edge."""
-    def clear(q):
-        work.d.qpos[:] = q
-        mujoco.mj_kinematics(work.m,work.d)
-        return work.clearance_ok()
+    clear = work.clear_at
 
     def nearby(point,frame,reference):
         poses = [reference+(q-reference+np.pi)%(2*np.pi)-np.pi

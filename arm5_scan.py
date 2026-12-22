@@ -132,20 +132,29 @@ class Workspace:
             return False
         return self.clearance_ok()
 
-    def clearance_ok(self):
+    def clear_at(self, q, *, probe_indent=0.):
+        self.d.qpos[:] = q
+        mujoco.mj_kinematics(self.m, self.d)
+        return self.clearance_ok(probe_indent=probe_indent)
+
+    def clearance_ok(self, *, probe_indent=0.):
         d = self.d
         site = d.site("acoustic")
         for i, vertices in self.hulls.items():
             points = vertices @ d.geom_xmat[i].reshape(3,3).T + d.geom_xpos[i]
             if np.any(points.min(0)<self.lower) or np.any(points.max(0)>[.50001,.50001,.30001]):
                 return False
-            tolerance = .0005 if i == self.m.geom("probe_shell").id else .00001
+            # Only the probe may compress the phantom during simulated force control.
+            probe = i == self.m.geom("probe_shell").id
+            tolerance = .0005 + probe_indent if probe else .00001
             axes = self.radii - tolerance
+            if np.any(axes <= 0):
+                return False
             lo,hi = points.min(0),points.max(0)
             if np.any(lo > self.center + axes) or np.any(hi < self.center - axes):
                 continue
             # Scale the ellipsoid to a unit sphere and test each convex-hull facet.
-            key = tuple(np.round(np.r_[site.xpos,site.xmat],8)) if i == self.m.geom("probe_shell").id else None
+            key = tuple(np.round(np.r_[site.xpos,site.xmat],8)) if probe and not probe_indent else None
             if key in self.probe_cache:
                 if self.probe_cache[key]:
                     return False

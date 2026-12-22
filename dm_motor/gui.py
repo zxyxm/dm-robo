@@ -225,6 +225,7 @@ class MotorWindow(QMainWindow):
         self.resize(1050, 775)
         self.worker = None
         self.stop_event = None
+        self.disable_warning = None
         self.setting_ids = False
         self.switching_mode = False
         self.zeroing = False
@@ -384,7 +385,7 @@ class MotorWindow(QMainWindow):
         row = self.table.currentRow()
         axis_ready = ready and row >= 0 and self.table.item(row, 1).text() == "失能"
         self.id_button.setEnabled(axis_ready)
-        self.params_button.setEnabled(row >= 0 and self.online)
+        self.params_button.setEnabled(row >= 0 and self.online and idle and not self.disconnecting)
         self.zero_button.setEnabled(axis_ready)
         selected = self.control_mode.currentData()
         pos = self.positions[row] if row >= 0 else None
@@ -436,6 +437,7 @@ class MotorWindow(QMainWindow):
         except ValueError as exc:
             QMessageBox.warning(self, "通信设置", str(exc))
             return
+        self.disable_warning = None
         self.worker = MotorThread(self.interface.currentText(), channel, self.speed.value(),
                                   [Joint(s, m) for s, m in zip(slave, master)], self)
         self.worker.connected.connect(self.link_opened)
@@ -462,7 +464,7 @@ class MotorWindow(QMainWindow):
         self.worker.closing.set()
         if self.stop_event is not None:
             self.stop_event.set()
-        self.notice.setText("正在断开，等待运动清理…")
+        self.notice.setText(self.disable_warning or "正在断开，等待运动清理…")
         self.refresh_controls()
 
     def link_closed(self):
@@ -477,11 +479,13 @@ class MotorWindow(QMainWindow):
         self.online = self.disconnecting = self.locked = False
         for row in range(6):
             self.show_feedback(row, None)
-        if not self.notice.text().startswith(("通信中断", "关闭通信", "失能未确认")):
+        if self.disable_warning:
+            self.notice.setText(self.disable_warning)
+        elif not self.notice.text().startswith(("通信中断", "关闭通信")):
             self.notice.setText("已断开")
         if self.close_pending:
-            if self.notice.text().startswith("失能未确认"):
-                QMessageBox.warning(self, "失能未确认", self.notice.text())
+            if self.disable_warning:
+                QMessageBox.warning(self, "失能未确认", self.disable_warning)
             self.close()
 
     def show_feedback(self, row, state):
@@ -505,6 +509,8 @@ class MotorWindow(QMainWindow):
         self.refresh_controls()
 
     def open_parameters(self):
+        if not self.params_button.isEnabled():
+            return
         row = self.table.currentRow()
         dialog = QDialog(self)
         dialog.setWindowTitle(f"J{row + 1} 内部参数（只读）")
@@ -659,6 +665,8 @@ class MotorWindow(QMainWindow):
     def finish_motion(self, message, locked):
         self.stop_event = None
         self.locked = locked
+        if locked and message.startswith("失能未确认"):
+            self.disable_warning = message
         self.notice.setText(message)
         self.refresh_controls()
 

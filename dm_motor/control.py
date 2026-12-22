@@ -15,6 +15,7 @@ PARAMETERS.update({50: "u_off", 51: "v_off", 52: "k1", 53: "k2", 54: "m_off",
                    55: "dir", 80: "p_m", 81: "xout"})
 INTEGER_PARAMETERS = {*range(7, 11), *range(13, 17), 35, 36}
 CONTROL_MODES = {1: "MIT", 2: "位置速度", 3: "速度"}
+MAX_TRAVEL = math.radians(5)
 # Some models share factory limits, and the limits can be edited on the drive.
 FACTORY_LIMITS = {
     (12.5, 30, 10): "DM4310", (12.5, 50, 10): "DM4310-48V",
@@ -99,7 +100,7 @@ class Joint:
         deadline = time.monotonic() + 0.15
         while (remaining := deadline - time.monotonic()) > 0:
             msg = bus.recv(remaining)
-            if msg and msg[0] == self.master and match(msg[1]):
+            if msg and msg[0] == self.master and len(msg[1]) == 8 and match(msg[1]):
                 return msg[1]
         raise TimeoutError(f"CAN 0x{self.slave:03X}: feedback timeout")
 
@@ -113,12 +114,19 @@ class Joint:
         if not all(math.isfinite(x) and x > 0 for x in self.limits):
             raise ValueError(f"Invalid MIT ranges: {self.limits}")
 
+    def _is_status(self, data):
+        # Register replies use the same Master ID and start with the slave ID.
+        # Reject ambiguous frames even if the low nibble matches this joint.
+        if data[:2] == self.slave.to_bytes(2, "little") and data[2] in (0x33, 0x55, 0xaa):
+            return False
+        return data[0] & 15 == self.slave & 15
+
     def status(self, bus, command=None, *, offset=0):
         txid = self.slave + offset
         if command is None:
             txid = 0x7ff
             command = struct.pack("<HB5x", self.slave, 0xcc)
-        d = self.exchange(bus, txid, command, lambda d: d[0] & 15 == self.slave & 15)
+        d = self.exchange(bus, txid, command, self._is_status)
         raw = (int.from_bytes(d[1:3], "big"), d[3] << 4 | d[4] >> 4, (d[4] & 15) << 8 | d[5])
         p, v, t = [(2 * n / top - 1) * limit for n, top, limit in zip(raw, (65535, 4095, 4095), self.limits)]
         return d[0] >> 4, p, v, t, d[6], d[7]
@@ -199,6 +207,44 @@ def set_motor_ids(bus, motor, slave, master):
 
 class DisableUnconfirmed(RuntimeError):
     pass
+
+
+def _disable_and_verify(bus, owned):
+    failures = []
+    # Send all stop commands before waiting for any one axis.
+    for motor in reversed(owned):
+        try:
+            bus.send(motor.slave, b'\xff' * 7 + b'\xfd')
+        except Exception as exc:
+            failures.append(f"0x{motor.slave:X}: {exc}")
+
+    # The protocol has no transaction ID. Discard queued replies (including
+    # disable acknowledgements) before requesting independent status samples.
+    try:
+        deadline = time.monotonic() + .05
+        while bus.recv(.002) is not None:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("CAN receive queue did not clear")
+    except Exception as exc:
+        failures.append(str(exc))
+
+    for motor in owned:
+        consecutive = 0
+        try:
+            for _ in range(3):
+                try:
+                    disabled = motor.status(bus)[0] == 0
+                except TimeoutError:
+                    disabled = False
+                consecutive = consecutive + 1 if disabled else 0
+                if consecutive == 2:
+                    break
+            else:
+                failures.append(f"0x{motor.slave:X}: no two consecutive disabled readings")
+        except Exception as exc:
+            failures.append(f"0x{motor.slave:X}: {exc}")
+    if failures:
+        raise DisableUnconfirmed("Disable unconfirmed: " + ", ".join(failures))
 
 
 @dataclass(frozen=True)
@@ -290,7 +336,7 @@ def move(bus, joints, offsets, on_sample=None, *, stop_requested=None, on_state=
             initial.append(state[1])
         if absolute:
             offsets = [target - pos for target, pos in zip(offsets, initial)]
-        if any(abs(delta) > math.radians(5) for delta in offsets):
+        if any(abs(delta) > MAX_TRAVEL for delta in offsets):
             raise ValueError("Travel limited to 5 degrees per command")
         profile = MotionProfile(max(map(abs, offsets)), speed, acceleration)
         for motor, pos, delta in zip(joints, initial, offsets):
@@ -343,8 +389,10 @@ def move(bus, joints, offsets, on_sample=None, *, stop_requested=None, on_state=
                 if state[0] != 1:
                     raise RuntimeError(f"0x{motor.slave:X}: drive status 0x{state[0]:X}, expected enabled")
                 error = math.degrees(state[1] - target)
-                if mode == 3 and abs(state[1] - pos) > math.radians(5):
-                    raise UnsafeMotion(f"0x{motor.slave:X}: velocity jog exceeded 5 degree travel")
+                travel = state[1] - pos
+                if abs(travel) > MAX_TRAVEL:
+                    raise UnsafeMotion(f"0x{motor.slave:X}: exceeded 5 degree travel "
+                                       f"({math.degrees(travel):+.2f} deg)")
                 if mode != 3 and abs(error) > 8:
                     raise UnsafeMotion(f"0x{motor.slave:X}: tracking error {error:+.2f} deg "
                                        f"(target {math.degrees(target):.2f}, actual {math.degrees(state[1]):.2f})")
@@ -365,17 +413,5 @@ def move(bus, joints, offsets, on_sample=None, *, stop_requested=None, on_state=
                         for motor, pos, delta in zip(joints, initial, offsets)}
             time.sleep(.015)
     finally:
-        failures = []
-        for motor in reversed(owned):
-            try:
-                bus.send(motor.slave, b'\xff' * 7 + b'\xfd')
-            except Exception as exc:
-                failures.append(str(exc))
-        for motor in owned:
-            try:
-                if not any(motor.status(bus)[0] == 0 for _ in range(3)):
-                    failures.append(f"0x{motor.slave:X} still enabled or faulted")
-            except Exception as exc:
-                failures.append(str(exc))
-        if failures:
-            raise DisableUnconfirmed("Disable unconfirmed: " + ", ".join(failures))
+        if owned:
+            _disable_and_verify(bus, owned)
